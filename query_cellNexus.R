@@ -123,9 +123,14 @@ query_quality_hca_primary_data <- function() {
 
 query_wehi_prostate_primary_data <- function() {
   get_metadata(
-    local_metadata = "/vast/projects/cellxgene_curated/prostate_atlas/prostate_metadata.v0.3.3.parquet",
+    local_metadata = "/vast/projects/cellxgene_curated/prostate_atlas/prostate_metadata.v0.3.4.parquet",
     cloud_metadata = NULL
   ) |>
+    dplyr::filter(is_primary_data == TRUE)
+}
+
+query_prostate_primary_data <- function() {
+  get_metadata(cloud_metadata = get_metadata_url("prostate_metadata.v0.3.4.parquet")) |>
     dplyr::filter(is_primary_data == TRUE)
 }
 
