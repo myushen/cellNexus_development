@@ -270,7 +270,7 @@ tar_script({
   # scTME has no donor, assay, ethnicity, or age columns. any_of() skips names
   # that are absent; the rest of the columns are sorted, as in the prostate script.
   first_cols <- c(
-    "cell_id", "cell_type", "sample_id", "dataset_id", "feature_count", "cancer",
+    "cell_id", "cell_type", "sample_id", "dataset_id", "feature_count", "is_primary_data", "cancer",
     "tissue", "site", "sorting", "clinical_stage", "treatment_response",
     "cell_annotation_blueprint_singler", "cell_annotation_monaco_singler",
     "cell_annotation_azimuth_l2", "cell_type_unified_ensemble", "is_immune",
@@ -443,7 +443,13 @@ tar_script({
           meta <- meta |>
             dplyr::mutate(feature_count = as.integer(nrow(BPCells::open_matrix_10x_hdf5("/vast/scratch/users/shen.m/tmeatlas/tme_atlas_human_counts.h5"))))
         }
-
+        
+        # TEMPORARY fix: Delete this part after re-run the whole pipeline. 
+        if (!"is_primary_data" %in% names(meta)) {
+          meta <- meta |>
+            dplyr::mutate(is_primary_data = TRUE)
+        }
+        
         # Column order: first_cols first, the rest sorted
         meta |>
           dplyr::select(dplyr::any_of(first_cols),

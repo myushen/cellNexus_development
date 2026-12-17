@@ -160,7 +160,8 @@ tar_script({
             is.na(cellType_fine) | cellType_fine == "",
             "Unknown",
             cellType_fine
-          )
+          ),
+          is_primary_data = TRUE
         ) |>
         dplyr::collect() |>
         dplyr::arrange(.ingest_row) |>
