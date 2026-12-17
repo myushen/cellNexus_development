@@ -1,4 +1,5 @@
 library(targets)
+library(tidyverse)
 
 target_store <- "/vast/projects/cellxgene_curated/prostate_atlas/"
 
@@ -328,10 +329,9 @@ prostate_cellxgene_map <- tibble::tribble(
   "epithelial_club",                "epithelial",
   "epithelial_hillock",             "epithelial",
   "epithelial_neuroendocrine_like", "endocrine",
-  # No usable label: keep a value that is neither an immune_graph node nor in
-  # nonimmune_cellxgene, so it casts no vote. It must not be NA: with NA the
-  # HPCell case_when would leave "non immune" in place and is_immune would be TRUE.
-  "unidentified",                   "unidentified"
+  # No usable label. Same unified label as CELLxGENE "unknown" -> "other":
+  # "other" is in nonimmune_cellxgene, so this is a non-immune override.
+  "unidentified",                   "other"
 )
 
 prostate_maps <- HPCell::celltype_unification_maps
@@ -426,6 +426,7 @@ job::job({
   
 })
 
+tar_progress_branches(store=my_store)
 
 # tar_workspace(cell_type_concensus_tbl_fab8166b12075604,store=my_store)
 # debugonce(cell_type_ensembl_harmonised)
@@ -498,7 +499,7 @@ tar_script({
       hpcell_output_metadata,
       {
         harmonised_meta <- tar_read(harmonised_meta, store = ingestion_store)
-        
+      
         # One tibble per HPCell output (tar_read gives a list with one tibble per sample).
         # Columns already in harmonised_meta (e.g. nCount_RNA, cell_type) are
         # dropped from the HPCell side so the join does not create .x / .y duplicates.
@@ -905,12 +906,13 @@ sce = get_metadata(local_metadata = "/vast/projects/cellxgene_curated/prostate_a
                    cloud_metadata = NULL) |>
   #filter(sample_id %in% c("5e19044ab72e9295bdce1b455e8aa309", "SCG-PCA6-T-HG")) |>
   get_single_cell_experiment(cache_directory = "/vast/projects/cellxgene_curated/prostate_atlas",
-                             assays = c("counts","cpm", "sct", "rank"))
+                             assays = c("counts","cpm", "sct", "rank"),
+                             repository = NULL)
 
 pb = get_metadata(local_metadata = "/vast/projects/cellxgene_curated/prostate_atlas/prostate_metadata.v0.3.4.parquet",
                   cloud_metadata = NULL) |>
   #filter(sample_id %in% c("5e19044ab72e9295bdce1b455e8aa309", "SCG-PCA6-T-HG")) |>
-  get_pseudobulk(cache_directory = "/vast/projects/cellxgene_curated/prostate_atlas")
+  get_pseudobulk(cache_directory = "/vast/projects/cellxgene_curated/prostate_atlas", repository = NULL)
 
 # Upload to cloud...
 
@@ -998,4 +1000,6 @@ qc_totals_plot <- qc_totals |>
   ) +
   theme_minimal(base_size = 12)
 
-qc_totals_plot
+qc_totals_plot |>
+  ggsave("/vast/home/users/shen.m/git_control/cellNexus_development/prostate-2026/prostate_qc_plots.png", plot = _)
+
