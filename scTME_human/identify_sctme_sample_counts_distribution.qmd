@@ -1,0 +1,377 @@
+---
+title: "identify_sctme_sample_counts_distribution"
+author: "Mengyuan Shen"
+date: `Sys.Date()`
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    code-fold: true
+---
+
+
+# Setup
+
+Metrics, the shared HPCell decision tree (`impute_x_approximate_distribution()`),
+and per-study histograms (2–3 samples in each decision) all run inside one
+targets pipeline.
+
+```{r}
+library(targets)
+library(dplyr)
+library(stringr)
+library(glue)
+library(DBI)
+library(duckdb)
+library(arrow)
+library(tidySingleCellExperiment)
+library(HPCell)
+set.seed(12345)
+
+cache_directory <- "/vast/scratch/users/shen.m/tmeatlas/scTME_human_atlas_harmonised"
+atlas_id <- "scTME_2026/0.1.0"
+counts_dir <- file.path(cache_directory, atlas_id, "counts")
+summary_store <- file.path(cache_directory, "calculate_sctme_raw_counts_target_store")
+metadata_csv <- "/vast/scratch/users/shen.m/tmeatlas/tme_atlas_human_metadata.csv.gz"
+sample_summary_parquet <- file.path(cache_directory, "sample_distribution_summary.parquet")
+
+tar_script({
+  library(dplyr)
+  library(SummarizedExperiment)
+  library(zellkonverter)
+  library(crew)
+  library(crew.cluster)
+  library(DBI)
+  library(duckdb)
+  library(arrow)
+  library(purrr)
+  library(targets)
+  library(HPCell)
+
+  cache_directory <- "/vast/scratch/users/shen.m/tmeatlas/scTME_human_atlas_harmonised"
+  atlas_id <- "scTME_2026/0.1.0"
+  counts_dir <- file.path(cache_directory, atlas_id, "counts")
+  metadata_csv <- "/vast/scratch/users/shen.m/tmeatlas/tme_atlas_human_metadata.csv.gz"
+  sample_summary_parquet <- file.path(cache_directory, "sample_distribution_summary.parquet")
+  plot_dir <- file.path(cache_directory, "calculate_sctme_raw_counts_target_store", "plots")
+  n_samples_per_dataset <- 3
+
+  # Helper to avoid repetition
+  new_elastic <- function(name, mem_gb, time_min, workers, crashes_max, cpus_per_task = 2, backup = NULL) {
+    crew_controller_slurm(
+      name = name,
+      workers = workers,
+      crashes_max = crashes_max,
+      seconds_idle = 30,
+      options_cluster = crew_options_slurm(
+        memory_gigabytes_required = mem_gb,
+        cpus_per_task = cpus_per_task,
+        time_minutes = time_min
+      ),
+      backup = backup
+    )
+  }
+
+  elastic_300         <- new_elastic("elastic_300",         300, 60 * 24, workers = 8,   crashes_max = 2)
+  elastic_160         <- new_elastic("elastic_160",         160, 60 * 24, workers = 10,  crashes_max = 2)
+  elastic_120         <- new_elastic("elastic_120",         120, 60 * 4,  workers = 24,  crashes_max = 1, cpus_per_task = 1, backup = elastic_160)
+  elastic_80          <- new_elastic("elastic_80",           80, 60 * 4,  workers = 35,  crashes_max = 1, cpus_per_task = 1, backup = elastic_120)
+  elastic_40          <- new_elastic("elastic_40",           40, 60 * 4,  workers = 70,  crashes_max = 1, cpus_per_task = 1, backup = elastic_80)
+  elastic_20          <- new_elastic("elastic_20",           20, 60 * 4,  workers = 140, crashes_max = 1, cpus_per_task = 1, backup = elastic_40)
+  elastic_10          <- new_elastic("elastic_10",           10, 60 * 4,  workers = 290, crashes_max = 2, cpus_per_task = 1, backup = elastic_20)
+  elastic_5_minimal   <- new_elastic("elastic_5_minimal",     5, 60 * 4,  workers = 440, crashes_max = 2, cpus_per_task = 1, backup = elastic_10)
+
+  controllers <- crew_controller_group(
+    elastic_10, elastic_20, elastic_40, elastic_80, elastic_120, elastic_160, elastic_300, elastic_5_minimal
+  )
+
+  tar_option_set(
+    memory             = "transient",
+    garbage_collection = 100,
+    storage            = "worker",
+    retrieval          = "worker",
+    error              = "continue",
+    cue                = tar_cue(mode = "thorough"),
+    format             = "qs",
+    workspace_on_error = TRUE,
+    controller         = controllers,
+    trust_object_timestamps = TRUE,
+    resources = tar_resources(
+      crew = tar_resources_crew(controller = "elastic_5_minimal")
+    )
+  )
+
+  # ── helpers ────────────────────────────────────────────────────────────────
+
+  pos_min_med_ratio <- function(x) {
+    pos <- x[x > 0]
+    min(pos) / median(pos)
+  }
+
+  pos_min_mean_ratio <- function(x) {
+    pos <- x[x > 0]
+    min(pos) / mean(pos)
+  }
+
+  get_positive_mode <- function(x) {
+    pos_x <- x[x > 0]
+    pos_x <- pos_x[!is.na(pos_x)]
+
+    if (length(pos_x) == 0) return(NA_real_)
+
+    sort(table(pos_x), decreasing = TRUE)[1] |> names() |> as.numeric()
+  }
+
+  # ── plotting helpers (used only in this pipeline) ──────────────────────────
+
+  select_samples_for_distribution_hist <- function(df, n_per_dataset = 3) {
+    df |>
+      dplyr::filter(!is.na(inferred_distribution)) |>
+      dplyr::group_by(inferred_distribution, dataset_id) |>
+      dplyr::slice_sample(n = n_per_dataset) |>
+      dplyr::ungroup()
+  }
+
+  plot_raw_counts_hist_pdf <- function(samples_to_plot,
+                                       pdf_file,
+                                       nrow = 1,
+                                       ncol = 3,
+                                       max_cells = 5e3,
+                                       hist_ylim = c(0, 1e5)) {
+    dir.create(dirname(pdf_file), recursive = TRUE, showWarnings = FALSE)
+    ncol <- min(ncol, max(nrow(samples_to_plot), 1L))
+
+    grDevices::pdf(pdf_file, width = 8 * ncol / 3, height = 4)
+    on.exit(grDevices::dev.off(), add = TRUE)
+    graphics::par(mfrow = c(nrow, ncol), mar = c(3, 3, 3.5, 1))
+
+    for (i in seq_len(nrow(samples_to_plot))) {
+      row <- samples_to_plot[i, ]
+      sce <- zellkonverter::readH5AD(file = row$file_name[[1]], reader = "R", use_hdf5 = TRUE)
+      if (ncol(sce) == 0) next
+      if (ncol(sce) > max_cells) sce <- sce[, sample(ncol(sce), max_cells)]
+
+      assay_name <- names(SummarizedExperiment::assays(sce))[1]
+      x <- as.numeric(SummarizedExperiment::assay(sce, assay_name))
+
+      gap_lab  <- if ("counts_gap_min_mean" %in% names(row)) signif(row$counts_gap_min_mean[[1]], 2) else NA
+      mode_lab <- if ("positive_mode"       %in% names(row)) round(row$positive_mode[[1]], 2)         else NA
+
+      hist_args <- list(
+        x      = x,
+        main   = paste(
+          c(row$inferred_distribution[[1]],
+            paste(row$sample_id[[1]], sep = " | "),
+            paste0("gap=", gap_lab, " mode=", mode_lab)),
+          collapse = "\n"
+        ),
+        xlab      = "",
+        breaks    = 100,
+        cex.main  = 0.7
+      )
+      if (!is.null(hist_ylim)) hist_args$ylim <- hist_ylim
+      do.call(graphics::hist, hist_args)
+    }
+
+    graphics::par(mfrow = c(1, 1))
+    invisible(pdf_file)
+  }
+
+  # Stage 1 – read SCE and return a minimal list with only what downstream needs.
+  # Keeping the raw matrix avoids re-reading the file in the metrics stage, while
+  # returning a plain list (not a full SCE) keeps the serialised object small.
+  read_sce_counts <- function(file) {
+    sce        <- readH5AD(file, reader = "R", use_hdf5 = TRUE)
+    if (ncol(sce) == 0) return(NULL)
+
+    assay_name <- names(sce@assays)[1]
+    counts_mat <- as.matrix(assay(sce, assay_name))
+
+    list(
+      sample_id  = basename(file),
+      counts_mat = counts_mat,
+      n_cells    = ncol(counts_mat),
+      n_genes    = nrow(counts_mat)
+    )
+  }
+
+  # Stage 2 – pure computation on the pre-loaded matrix; no I/O.
+  calc_counts_metrics <- function(sce_data) {
+    if (is.null(sce_data)) return(NULL)
+
+    counts_vec <- as.numeric(sce_data$counts_mat)
+    tol        <- 1e-4
+    all_int    <- all(counts_vec == floor(counts_vec), na.rm = TRUE)
+
+    tibble::tibble(
+      sample_id          = sce_data$sample_id,
+      min_val            = min(counts_vec,    na.rm = TRUE),
+      median_val         = median(counts_vec, na.rm = TRUE),
+      max_val            = max(counts_vec,    na.rm = TRUE),
+      counts_gap_min_med = pos_min_med_ratio(counts_vec),
+      counts_gap_min_mean= pos_min_mean_ratio(counts_vec),
+      positive_mode      = get_positive_mode(counts_vec),
+      has_negative       = min(counts_vec, na.rm = TRUE) < 0,
+      all_integer        = all_int,
+      has_rounding_error = !all_int && all(abs(counts_vec - round(counts_vec)) < tol, na.rm = TRUE),
+      n_cells            = sce_data$n_cells,
+      n_genes            = sce_data$n_genes,
+      is_gene_expression_likely_log = max_val < 20
+    )
+  }
+
+  read_sample_metadata <- function(metadata_csv) {
+    con <- DBI::dbConnect(duckdb::duckdb())
+    on.exit(DBI::dbDisconnect(con, shutdown = TRUE), add = TRUE)
+
+    dplyr::tbl(
+      con,
+      dbplyr::sql(glue::glue("
+        SELECT *
+        FROM read_csv_auto(
+          '{metadata_csv}',
+          nullstr = ['NA', ''],
+          header = true,
+          types = {{'clinical_stage': 'VARCHAR'}}
+        )
+      "))
+    ) |>
+      dplyr::select(sample, study, organ, cancer, site, sorting, clinical_stage, treatment_response) |>
+      dplyr::distinct() |>
+      dplyr::collect() |>
+      dplyr::mutate(
+        sample_id = paste0(sample, ".h5ad"),
+        dataset_id = study
+      )
+  }
+
+  # ── pipeline ───────────────────────────────────────────────────────────────
+
+  list(
+    tar_target(
+      files,
+      list.files(
+        counts_dir,
+        full.names = TRUE, pattern = "\\.h5ad$"
+      ),
+      deployment = "main"
+    ),
+
+    # Stage 1 – I/O-bound; needs memory for the full matrix
+    tar_target(
+      sce_counts,
+      read_sce_counts(files),
+      pattern   = map(files),
+      iteration = "list",
+      resources = tar_resources(
+        crew = tar_resources_crew(controller = "elastic_5_minimal")
+      )
+    ),
+
+    # Stage 2 – CPU-bound, no disk I/O; can run on smaller workers
+    tar_target(
+      sample_summary_df,
+      calc_counts_metrics(sce_counts),
+      pattern   = map(sce_counts),
+      iteration = "list",
+      resources = tar_resources(
+        crew = tar_resources_crew(controller = "elastic_10")
+      )
+    ),
+
+    # Stage 3 – collect per-sample metrics and join with study metadata.
+    # Classification is NOT done here; this is the canonical output written to disk.
+    tar_target(
+      sample_summary_df_joined,
+      {
+        metrics <- sample_summary_df |>
+          purrr::compact() |>
+          dplyr::bind_rows()
+
+        meta <- read_sample_metadata(metadata_csv)
+        stopifnot("sample_id is not unique in metadata" = !anyDuplicated(meta$sample_id))
+
+        metrics |>
+          dplyr::left_join(meta, by = "sample_id")
+      },
+      resources = tar_resources(
+        crew = tar_resources_crew(controller = "elastic_10")
+      )
+    ),
+
+    tar_target(
+      sample_summary_parquet_file,
+      {
+        arrow::write_parquet(sample_summary_df_joined, sample_summary_parquet)
+        sample_summary_parquet
+      },
+      format = "file",
+      deployment = "main"
+    ),
+
+    # Stage 4 – classify then sample 2–3 per study per decision, one PDF per group.
+    # impute_x_approximate_distribution is called here, only for plotting.
+    tar_target(
+      plot_jobs,
+      {
+        set.seed(12345)
+        sample_summary_df_joined |>
+          HPCell::impute_x_approximate_distribution(
+            counts_gap_threshold = 0.25,
+            pos_mode_threshold = 1
+          ) |>
+          select_samples_for_distribution_hist(n_per_dataset = n_samples_per_dataset) |>
+          dplyr::mutate(
+            file_name = file.path(counts_dir, sample_id),
+            pdf_file = file.path(
+              plot_dir,
+              inferred_distribution,
+              paste0(dataset_id, ".pdf")
+            )
+          ) |>
+          dplyr::group_by(inferred_distribution, dataset_id) |>
+          tar_group()
+      },
+      iteration = "group"
+    ),
+
+    tar_target(
+      hist_pdf,
+      plot_raw_counts_hist_pdf(
+        plot_jobs,
+        pdf_file = unique(plot_jobs$pdf_file),
+        nrow = 1,
+        ncol = 3
+      ),
+      pattern = map(plot_jobs),
+      iteration = "list",
+      format = "file",
+      resources = tar_resources(
+        crew = tar_resources_crew(controller = "elastic_10")
+      )
+    )
+  )
+
+}, ask = FALSE, script = glue("{summary_store}/_targets.R"))
+
+
+job::job({
+
+  tar_make(
+    # callr_function = NULL,
+    reporter = "summary",
+    script = glue("{summary_store}/_targets.R"),
+    store = glue("{summary_store}/_targets")
+  )
+
+})
+
+```
+
+# Sample statistics summary
+```{r}
+sample_summary_df <- tar_read(
+  sample_summary_df_joined,
+  store = glue("{summary_store}/_targets")
+)
+```
