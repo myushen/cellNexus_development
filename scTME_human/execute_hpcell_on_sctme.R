@@ -262,19 +262,48 @@ tar_script({
 
   cache_directory       <- "/vast/scratch/users/shen.m/tmeatlas/scTME_human_atlas_harmonised"
   harmonised_meta_path  <- file.path(cache_directory, "harmonised_meta.parquet")
+  sample_tbl_parquet    <- file.path(cache_directory, "sctme_transform_sample_tbl.parquet")
   my_store              <- file.path(cache_directory, "process_sctme_samples_hpcell_target_store")
   metadata_path         <- file.path(cache_directory, "scTME_metadata.v0.1.0.parquet")
   lr_parquet            <- file.path(cache_directory, "sctme_lr_signaling_pathway_strength.parquet")
   atlas_id              <- "scTME_2026/0.1.0"
 
-  # scTME has no donor, assay, ethnicity, or age columns. any_of() skips names
-  # that are absent; the rest of the columns are sorted, as in the prostate script.
+  # Names absent from a table are skipped. Columns not listed here are
+  # appended in alphabetical order.
   first_cols <- c(
-    "cell_id", "cell_type", "sample_id", "dataset_id", "feature_count", "is_primary_data", "cancer",
-    "tissue", "site", "sorting", "clinical_stage", "treatment_response",
-    "cell_annotation_blueprint_singler", "cell_annotation_monaco_singler",
-    "cell_annotation_azimuth_l2", "cell_type_unified_ensemble", "is_immune",
-    "file_id_cellNexus_single_cell", "file_id_cellNexus_pseudobulk", "atlas_id"
+    "cell_id",
+    "observation_joinid",
+    "dataset_id",
+    "sample_id",
+    "donor_id",
+    "feature_count",
+    "age_days",
+    "nFeature_expressed_in_sample",
+    "nCount_RNA",
+    "empty_droplet",
+    "cell_type_unified_ensemble",
+    "is_immune",
+    "subsets_Mito_percent",
+    "subsets_Ribo_percent",
+    "high_mitochondrion",
+    "high_ribosome",
+    "scDblFinder.class",
+    "file_id_cellNexus_single_cell",
+    "file_id_cellNexus_pseudobulk",
+    "count_upper_bound",
+    "nfeature_expressed_thresh",
+    "inferred_distribution",
+    "inversed_inferred_distribution",
+    "alive",
+    "cell_annotation_blueprint_singler",
+    "cell_annotation_monaco_singler",
+    "cell_annotation_azimuth_l2",
+    "ethnicity_flagging_score",
+    "low_confidence_ethnicity",
+    ".aggregated_cells",
+    "imputed_ethnicity",
+    "max_lt_10,min_lt_0,rounding_error",
+    "atlas_id"
   )
 
   elastic_40 <- crew_controller_slurm(
@@ -349,8 +378,7 @@ tar_script({
             cell_annotation_blueprint_singler = blueprint_first_labels_fine,
             cell_annotation_monaco_singler    = monaco_first_labels_fine,
             cell_annotation_azimuth_l2        = azimuth_predicted_celltype_l2,
-            azimuth, blueprint, monaco,
-            data_driven_ensemble, cell_type_unified_ensemble, is_immune
+            cell_type_unified_ensemble, is_immune
           )
 
         meta <- harmonised_meta |>
@@ -361,13 +389,9 @@ tar_script({
           dplyr::left_join(doublet_cells,           by = c("cell_id" = ".cell", "sample_id")) |>
           dplyr::mutate(
             cell_type_unified_ensemble        = dplyr::coalesce(cell_type_unified_ensemble,        "Unknown"),
-            data_driven_ensemble              = dplyr::coalesce(data_driven_ensemble,              "Unknown"),
             cell_annotation_blueprint_singler = dplyr::coalesce(cell_annotation_blueprint_singler, "Other"),
             cell_annotation_monaco_singler    = dplyr::coalesce(cell_annotation_monaco_singler,    "Other"),
             cell_annotation_azimuth_l2        = dplyr::coalesce(cell_annotation_azimuth_l2,        "Other"),
-            azimuth                           = dplyr::coalesce(azimuth,   "Other"),
-            blueprint                         = dplyr::coalesce(blueprint, "Other"),
-            monaco                            = dplyr::coalesce(monaco,    "Other"),
             file_id_cellNexus_single_cell     = paste0(sample_id, ".h5ad"),
             # No chunking: one pseudobulk file per sample, named like the single cell file
             # (required by cellNexus::get_pseudobulk())
@@ -383,6 +407,15 @@ tar_script({
             paste(harmonised_meta$sample_id, harmonised_meta$cell_id, sep = "\t")
           )
         )
+
+        # Intermediate HPCell columns. The published labels are
+        # cell_annotation_* and cell_type_unified_ensemble. Mito sum and
+        # detected arrive on the alive/empty/doublet tables.
+        meta <- meta |>
+          dplyr::select(-dplyr::any_of(c(
+            "azimuth", "blueprint", "monaco", "data_driven_ensemble",
+            "subsets_Mito_detected", "subsets_Mito_sum"
+          )))
 
         # Column order: first_cols first, the rest sorted
         meta <- meta |>
@@ -402,6 +435,17 @@ tar_script({
       {
         meta <- hpcell_output_metadata
 
+        # Sample-level transform record. The parquet column sample_id is the
+        # file stem plus ".h5ad"; metadata sample_id matches the bare `sample` column.
+        sample_distribution <- arrow::read_parquet(sample_tbl_parquet) |>
+          dplyr::transmute(
+            sample_id = sample,
+            count_upper_bound,
+            nfeature_expressed_thresh = as.integer(feature_thresh),
+            inferred_distribution,
+            inversed_inferred_distribution = method_to_apply
+          )
+
         # Per-sample HPCell transform sanity checks, as one compact string per sample:
         # "max_lt_10,min_lt_0,rounding_error", e.g. "1,0,0" (0 when a sample has no entry)
         sanity_flags <- tar_read(sanity_checked_sample_stats_combined, store = my_store) |>
@@ -419,6 +463,7 @@ tar_script({
           dplyr::mutate(.aggregated_cells = as.integer(.aggregated_cells))
 
         meta <- meta |>
+          dplyr::left_join(sample_distribution, by = "sample_id") |>
           dplyr::left_join(sample_celltype_count, by = c("sample_id", "cell_type_unified_ensemble")) |>
           dplyr::left_join(sanity_flags, by = "sample_id") |>
           dplyr::mutate(
