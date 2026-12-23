@@ -797,6 +797,86 @@ job::job({
 
 tar_progress_branches( store    = glue("{cache_store}/_targets"))
 
+# =============================================================================
+# scTME_metadata.v0.2.0.parquet
+# =============================================================================
+# cellNexus annotations only. Built from v0.1.0 by dropping the original
+# scTME fields, plus cell_type and tissue, which are renamed from
+# cellType_fine and organ. Join keys cell_id and sample_id are kept so
+# get_tme_metadata() can be attached afterwards.
+library(dplyr)
+library(duckdb)
+library(DBI)
+
+sctme_v010_parquet <- file.path(cache_directory, "scTME_metadata.v0.1.0.parquet")
+sctme_v020_parquet <- file.path(cache_directory, "scTME_metadata.v0.2.0.parquet")
+
+sctme_v020_columns <- c(
+  "cell_id",
+  "dataset_id",
+  "sample_id",
+  "feature_count",
+  "nFeature_expressed_in_sample",
+  "nCount_RNA",
+  "empty_droplet",
+  "cell_type_unified_ensemble",
+  "is_immune",
+  "subsets_Mito_percent",
+  "subsets_Ribo_percent",
+  "high_mitochondrion",
+  "high_ribosome",
+  "scDblFinder.class",
+  "file_id_cellNexus_single_cell",
+  "file_id_cellNexus_pseudobulk",
+  "count_upper_bound",
+  "nfeature_expressed_thresh",
+  "inferred_distribution",
+  "inversed_inferred_distribution",
+  "alive",
+  "cell_annotation_blueprint_singler",
+  "cell_annotation_monaco_singler",
+  "cell_annotation_azimuth_l2",
+  ".aggregated_cells",
+  "max_lt_10,min_lt_0,rounding_error",
+  "atlas_id",
+  "is_primary_data"
+)
+
+sctme_original_columns <- c(
+  "cancer",
+  "cellType_fine",
+  "cellType_fine_abbr",
+  "clinical_stage",
+  "nFeature_RNA",
+  "percent.mt",
+  "site",
+  "sorting",
+  "treatment_response"
+)
+
+# Renamed from original scTME columns: cellType_fine -> cell_type, organ -> tissue.
+sctme_renamed_columns <- c(
+  "cell_type",
+  "tissue"
+)
+
+con_v020 <- dbConnect(duckdb::duckdb(), dbdir = ":memory:")
+sctme_v010 <- tbl(con_v020, sql(glue("SELECT * FROM read_parquet('{sctme_v010_parquet}')")))
+
+sctme_v020 <- sctme_v010 |>
+  dplyr::select(-dplyr::any_of(c(sctme_original_columns, sctme_renamed_columns))) |>
+  dplyr::select(dplyr::all_of(sctme_v020_columns))
+
+sctme_v020_sql <- dbplyr::sql_render(sctme_v020)
+DBI::dbExecute(
+  con_v020,
+  glue(
+    "COPY ({sctme_v020_sql}) TO '{sctme_v020_parquet}' ",
+    "(FORMAT PARQUET, COMPRESSION ZSTD, COMPRESSION_LEVEL 15)"
+  )
+)
+DBI::dbDisconnect(con_v020, shutdown = TRUE)
+
 # ---- Query examples -----------------------------------------------------------
 # cache_directory is the atlas root. get_single_cell_experiment() and
 # get_pseudobulk() append atlas_id themselves:
@@ -804,7 +884,7 @@ tar_progress_branches( store    = glue("{cache_store}/_targets"))
 #   <cache_directory>/scTME_2026/0.1.0/pseudobulk/counts/<sample_id>.h5ad
 library(cellNexus)
 
-metadata_parquet <- file.path(cache_directory, "scTME_metadata.v0.1.0.parquet")
+metadata_parquet <- file.path(cache_directory, "scTME_metadata.v0.2.0.parquet")
 
 # Local
 samples <- get_metadata(local_metadata = metadata_parquet,
